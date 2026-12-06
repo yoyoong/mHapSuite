@@ -27,6 +27,19 @@ import java.util.*;
 public class Util {
     public static final Logger log = LoggerFactory.getLogger(Util.class);
 
+    // mHap lines (and the reads they hold) that parseMhapFile skipped because their methylation
+    // string contains "." (a CpG site without a call); summed over all calls of parseMhapFile
+    private long skippedMissingLines = 0;
+    private long skippedMissingReads = 0;
+
+    public long getSkippedMissingLines() {
+        return skippedMissingLines;
+    }
+
+    public long getSkippedMissingReads() {
+        return skippedMissingReads;
+    }
+
     public Region parseRegion(String regionStr) {
         Region region = new Region();
         region.setChrom(regionStr.split(":")[0]);
@@ -177,28 +190,19 @@ public class Util {
     }
 
     public List<Integer> getCpgPosListInRegion(List<Integer> cpgPosList, Region region) throws Exception {
-        Integer cpgStartPos = 0;
-        Integer cpgEndPos = cpgPosList.size() - 1;
-        for (int i = 0; i < cpgPosList.size(); i++) {
-            if (cpgPosList.get(i) < region.getStart() && cpgPosList.get(i + 1) >= region.getStart()) {
-                cpgStartPos = i + 1;
-                break;
-            }
+        // CpG sites with region.start <= pos <= region.end; cpgPosList is sorted.
+        // The end index is exclusive. It used to start at size() - 1, which dropped the last CpG site
+        // of the region whenever cpgPosList held no CpG site after the region end.
+        int cpgStartPos = 0;
+        while (cpgStartPos < cpgPosList.size() && cpgPosList.get(cpgStartPos) < region.getStart()) {
+            cpgStartPos++;
         }
-        for (int i = cpgStartPos; i < cpgPosList.size(); i++) {
-            if (cpgPosList.get(i) > region.getEnd()) {
-                cpgEndPos = i;
-                break;
-            } else if (cpgPosList.get(i).equals(region.getEnd())) {
-                cpgEndPos = i + 1;
-                break;
-            }
+        int cpgEndPos = cpgStartPos;
+        while (cpgEndPos < cpgPosList.size() && cpgPosList.get(cpgEndPos) <= region.getEnd()) {
+            cpgEndPos++;
         }
 
-        List<Integer> cpgPosListInRegion = new ArrayList<>();
-        cpgPosListInRegion = cpgPosList.subList(cpgStartPos, cpgEndPos);
-
-        return cpgPosListInRegion;
+        return cpgPosList.subList(cpgStartPos, cpgEndPos);
     }
 
     public List<MHapInfo> parseMhapFile(String mhapPath, Region region, String strand, Boolean isMerge) throws IOException, InterruptedException {
@@ -217,6 +221,8 @@ public class Util {
                 continue;
             }
             if (mHapLine.split("\t")[3].contains(".")) { // include missing site(.), filter
+                skippedMissingLines++;
+                skippedMissingReads += Long.parseLong(mHapLine.split("\t")[4]);
                 continue;
             }
             MHapInfo mHapInfo = new MHapInfo(mHapLine.split("\t")[0], Integer.valueOf(mHapLine.split("\t")[1]),
@@ -291,35 +297,57 @@ public class Util {
         return cpgHpMatInRegion;
     }
 
+    /**
+     * Returns the calls of a read at the CpG sites of the region (cpgPosListInRegion), or "" when the
+     * read holds none of them. cpgPosList must hold the region and the read start or end (Stat fetches
+     * every CpG site of the reads). The read itself is not changed: a caller that keeps the result must
+     * also move the read start and end to the first and last kept CpG site, max(start, first region
+     * CpG) and min(end, last region CpG).
+     * A read that spans the whole region used to lose its last CpG site in the region.
+     */
     public String cutReads(MHapInfo mHapInfo, List<Integer> cpgPosList, List<Integer> cpgPosListInRegion) {
         String cpg = mHapInfo.getCpg();
+        if (cpgPosListInRegion.size() < 1) {
+            return "";
+        }
         Integer cpgStart = cpgPosListInRegion.get(0);
         Integer cpgEnd = cpgPosListInRegion.get(cpgPosListInRegion.size() - 1);
-
-        if (mHapInfo.getStart() < cpgStart) { // mhap.start在region.start左边
-            if (mHapInfo.getEnd() < cpgEnd) { // mhap.end在region.end左边
-                int pos = 0;
-                for (int j = cpgPosList.indexOf(mHapInfo.getStart()); j < cpgPosList.indexOf(cpgStart); j++) {
-                    pos++;
-                }
-                cpg = cpg.substring(pos);
-            } else { // mhap.end在region.end右边
-                int pos = cpgPosList.indexOf(mHapInfo.getStart());
-                int pos1 = cpgPosList.indexOf(cpgStart);
-                int pos2 = cpgPosList.indexOf(cpgEnd);
-                cpg = cpg.substring(pos1 - pos, pos2 - pos);
-            }
-        } else { // mhap.start在region.start右边
-            if (mHapInfo.getEnd() > cpgEnd) { // mhap.end在region.end右边
-                int pos = 0;
-                for (int j = cpgPosList.indexOf(mHapInfo.getStart()); j <= cpgPosList.indexOf(cpgEnd); j++) {
-                    pos++;
-                }
-                cpg = cpg.substring(0, pos);
-            }
+        if (mHapInfo.getEnd() < cpgStart || mHapInfo.getStart() > cpgEnd) {
+            return "";
         }
 
-        return cpg;
+        int last = cpgPosList.size() - 1;
+        int readFirst = indexOfList(cpgPosList, 0, last, mHapInfo.getStart());
+        if (readFirst < 0) {
+            // the read starts before cpgPosList (a long read, further from the region than the flank
+            // fetched by the caller): locate it from its last CpG site instead
+            int readLast = indexOfList(cpgPosList, 0, last, mHapInfo.getEnd());
+            readFirst = readLast < 0 ? Integer.MIN_VALUE : readLast - (cpg.length() - 1);
+        }
+        int keepFirst = indexOfList(cpgPosList, 0, last, Math.max(mHapInfo.getStart(), cpgStart));
+        int keepLast = indexOfList(cpgPosList, 0, last, Math.min(mHapInfo.getEnd(), cpgEnd));
+        if (readFirst == Integer.MIN_VALUE || keepFirst < 0 || keepLast < 0 || keepFirst < readFirst
+                || keepLast - readFirst >= cpg.length()) {
+            throw new IllegalArgumentException("Read " + mHapInfo.getChrom() + ":" + mHapInfo.getStart() + "-"
+                    + mHapInfo.getEnd() + " " + cpg + " does not match the CpG sites of the CpG file;"
+                    + " check that the mHap file and the CpG file use the same genome.");
+        }
+
+        return cpg.substring(keepFirst - readFirst, keepLast - readFirst + 1);
+    }
+
+    /**
+     * Flank (bp) to fetch on both sides of a region with parseCpgFileWithShift so that the CpG list
+     * holds every CpG site of every read (at least minShift). Reads can reach further than a fixed
+     * flank, and positions inside a read are found from its start in the CpG list.
+     */
+    public Integer getShiftCoveringReads(List<MHapInfo> mHapInfoList, Region region, Integer minShift) {
+        int shift = minShift;
+        for (MHapInfo mHapInfo : mHapInfoList) {
+            shift = Math.max(shift, region.getStart() - mHapInfo.getStart());
+            shift = Math.max(shift, mHapInfo.getEnd() - region.getEnd());
+        }
+        return shift;
     }
 
     public R2Info getR2FromMat(Integer[][] cpgHpMat, Integer col1, Integer col2, Integer r2Cov) {

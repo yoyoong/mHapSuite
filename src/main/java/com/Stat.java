@@ -65,8 +65,9 @@ public class Stat {
                 continue;
             }
 
-            // parse the cpg file
-            List<Integer> cpgPosList = util.parseCpgFileWithShift(args.getCpgPath(), region, 500);
+            // parse the cpg file, over a range that holds every CpG site of the reads
+            Integer shift = util.getShiftCoveringReads(mHapInfoListMerged, region, 500);
+            List<Integer> cpgPosList = util.parseCpgFileWithShift(args.getCpgPath(), region, shift);
             if (cpgPosList.size() < 1) {
                 bufferedWriter.write(statInfo.print(metricsList));
                 continue;
@@ -80,6 +81,13 @@ public class Stat {
             log.info("Region: " + region.toHeadString() + " calculate end!");
         }
         bufferedWriter.close();
+
+        if (util.getSkippedMissingLines() > 0) {
+            log.warn("Skipped " + util.getSkippedMissingReads() + " reads (" + util.getSkippedMissingLines()
+                    + " mHap lines) whose methylation string contains '.' (a CpG site without a call);"
+                    + " stat uses only reads with a call at every CpG site. A read is counted once for each"
+                    + " region it overlaps.");
+        }
 
         log.info("Stat end!");
     }
@@ -137,11 +145,22 @@ public class Stat {
         List<Integer> cpgPosListInRegion = util.getCpgPosListInRegion(cpgPosList, region);
 
         if (args.getCutReads()) { // cut the cpg out of region
+            List<MHapInfo> mHapInfoListCut = new ArrayList<>();
             for (int i = 0; i < mHapInfoListMerged.size(); i++) {
                 MHapInfo mHapInfo = mHapInfoListMerged.get(i);
                 String cpg = util.cutReads(mHapInfo, cpgPosList, cpgPosListInRegion);
+                if (cpg.length() < 1) { // no CpG site of the read lies in the region
+                    continue;
+                }
                 mHapInfo.setCpg(cpg);
+                // move the read ends to its first and last CpG site in the region, so that positions
+                // computed from the read start (getR2FromList) point into the cut string; without this
+                // a read that started before the region raised StringIndexOutOfBoundsException
+                mHapInfo.setStart(Math.max(mHapInfo.getStart(), cpgPosListInRegion.get(0)));
+                mHapInfo.setEnd(Math.min(mHapInfo.getEnd(), cpgPosListInRegion.get(cpgPosListInRegion.size() - 1)));
+                mHapInfoListCut.add(mHapInfo);
             }
+            mHapInfoListMerged = mHapInfoListCut;
         }
 
         // calculate the default columns

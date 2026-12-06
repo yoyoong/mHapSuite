@@ -24,7 +24,7 @@ public class StatArgs implements Serializable {
     public Integer maxK = 10;
     @Annotation(Constants.K_DESCRIPTION)
     public Integer K = 4;
-    @Annotation(Constants.CPGCOV_DESCRIPTION)
+    @Annotation(Constants.STAT_CPGCOV_DESCRIPTION)
     public Integer cpgCov = 10;
     @Annotation(Constants.K4PLUS_DESCRIPTION)
     public Integer k4Plus = 10;

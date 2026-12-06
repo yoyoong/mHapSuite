@@ -132,6 +132,12 @@ public class Stat {
                 line += "\t" + "Entropy";
             } else if (metricsList.get(i).equals("R2")) {
                 line += "\t" + "R2";
+            } else if (metricsList.get(i).equals("FDRP")) {
+                line += "\t" + "FDRP";
+            } else if (metricsList.get(i).equals("qFDRP")) {
+                line += "\t" + "qFDRP";
+            } else if (metricsList.get(i).equals("MeConcord")) {
+                line += "\t" + "RC" + "\t" + "CC" + "\t" + "NRC" + "\t" + "NCC";
             }
         }
         line += "\n";
@@ -210,6 +216,12 @@ public class Stat {
         statInfo.setnCPG(cpgPosListInRegion.size());
         Double[] nPairsAndR2 = calculateNPairsAndR2(mHapInfoListMerged, cpgPosList, cpgPosListInRegion, args.getR2Cov());
         statInfo.setnPairs(nPairsAndR2[0].intValue());
+        // FDRP, qFDRP and MeConcord use the calls at the CpG sites of the region only
+        double[] pairMetrics = null;
+        if (nReads >= args.getCpgCov() && (metricsList.contains("FDRP") || metricsList.contains("qFDRP")
+                || metricsList.contains("MeConcord"))) {
+            pairMetrics = util.calculateReadPairMetrics(mHapInfoListMerged, cpgPosList, cpgPosListInRegion);
+        }
         for (int i = 0; i < metricsList.size(); i++) {
             if (metricsList.get(i).equals("MM")) {
                 if (nReads < args.getCpgCov()) {
@@ -255,6 +267,15 @@ public class Stat {
                 }
             } else if (metricsList.get(i).equals("R2")) {
                 statInfo.setR2(nPairsAndR2[1]);
+            } else if (pairMetrics != null && metricsList.get(i).equals("FDRP")) {
+                statInfo.setFDRP(pairMetrics[0]);
+            } else if (pairMetrics != null && metricsList.get(i).equals("qFDRP")) {
+                statInfo.setqFDRP(pairMetrics[1]);
+            } else if (pairMetrics != null && metricsList.get(i).equals("MeConcord")) {
+                statInfo.setRC(pairMetrics[2]);
+                statInfo.setCC(pairMetrics[3]);
+                statInfo.setNRC(pairMetrics[4]);
+                statInfo.setNCC(pairMetrics[5]);
             }
         }
 

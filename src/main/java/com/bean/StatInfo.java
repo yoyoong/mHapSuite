@@ -24,6 +24,12 @@ public class StatInfo implements Serializable {
     public Double MCR = Double.NaN; // MCR=cBase\tBase
     public Double Entropy = Double.NaN; //
     public Double R2 = Double.NaN; //
+    public Double FDRP = Double.NaN; // read pairs sharing a CpG site that differ at any shared site
+    public Double qFDRP = Double.NaN; // mean fraction of shared CpG sites that differ, over the same pairs
+    public Double RC = Double.NaN; // MeConcord read concordance
+    public Double CC = Double.NaN; // MeConcord CpG concordance
+    public Double NRC = Double.NaN; // RC minus its expected value
+    public Double NCC = Double.NaN; // CC minus its expected value
 
     public String getChr() {
         return chr;
@@ -186,6 +192,54 @@ public class StatInfo implements Serializable {
     }
 
 
+    public Double getFDRP() {
+        return FDRP;
+    }
+
+    public void setFDRP(Double FDRP) {
+        this.FDRP = FDRP;
+    }
+
+    public Double getqFDRP() {
+        return qFDRP;
+    }
+
+    public void setqFDRP(Double qFDRP) {
+        this.qFDRP = qFDRP;
+    }
+
+    public Double getRC() {
+        return RC;
+    }
+
+    public void setRC(Double RC) {
+        this.RC = RC;
+    }
+
+    public Double getCC() {
+        return CC;
+    }
+
+    public void setCC(Double CC) {
+        this.CC = CC;
+    }
+
+    public Double getNRC() {
+        return NRC;
+    }
+
+    public void setNRC(Double NRC) {
+        this.NRC = NRC;
+    }
+
+    public Double getNCC() {
+        return NCC;
+    }
+
+    public void setNCC(Double NCC) {
+        this.NCC = NCC;
+    }
+
     public String print(List<String> metricsList) {
         String line = this.chr + "\t" + this.start + "\t" + this.end + "\t" + this.nReads + "\t" + this.mBase + "\t" + this.cBase + "\t"
                 + this.tBase + "\t" + this.K4plus + "\t" + this.nDR + "\t" + this.nMR + "\t" + this.nCPG + "\t" + this.nPairs;
@@ -206,6 +260,13 @@ public class StatInfo implements Serializable {
                 line += "\t" + String.format("%.8f", this.Entropy);
             } else if (metricsList.get(i).equals("R2")) {
                 line += "\t" + String.format("%.8f", this.R2);
+            } else if (metricsList.get(i).equals("FDRP")) {
+                line += "\t" + String.format("%.8f", this.FDRP);
+            } else if (metricsList.get(i).equals("qFDRP")) {
+                line += "\t" + String.format("%.8f", this.qFDRP);
+            } else if (metricsList.get(i).equals("MeConcord")) {
+                line += "\t" + String.format("%.8f", this.RC) + "\t" + String.format("%.8f", this.CC)
+                        + "\t" + String.format("%.8f", this.NRC) + "\t" + String.format("%.8f", this.NCC);
             }
         }
         line += "\n";

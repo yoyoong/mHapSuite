@@ -646,6 +646,151 @@ public class Util {
         return Entropy;
     }
 
+    // calls of a read at the CpG sites of a region: the region index of its first site, its calls and
+    // the number of reads with these calls
+    private static class RegionCalls {
+        final int offset;
+        final char[] calls;
+        long count;
+
+        RegionCalls(int offset, char[] calls) {
+            this.offset = offset;
+            this.calls = calls;
+        }
+    }
+
+    /**
+     * Read-pair metrics of a region, from the calls at the CpG sites inside the region only (with or without
+     * -cutReads), with every read counted cnt times:
+     * FDRP and qFDRP, region versions of the per-CpG scores of Scherer et al. (2020, Nucleic Acids Res 48:e46):
+     * over the read pairs that share at least one CpG site, FDRP is the fraction of pairs that differ at any
+     * shared site and qFDRP the mean over these pairs of the fraction of shared sites that differ;
+     * RC, CC, NRC and NCC of MeConcord (Zhang and Wang 2022, Bioinformatics 38:i307): RC is the fraction of
+     * concordant call pairs among pairs of calls at the same site in two different reads, CC the same among
+     * pairs of calls at two sites of the same read, and NRC = RC - (pR^2 + (1 - pR)^2), NCC = CC - (pC^2 +
+     * (1 - pC)^2), with pR and pC the methylated fractions of the calls weighted as in MeConcord.
+     * The definitions are those of mHapCPEL (src/ObservedMetrics.py).
+     *
+     * @return {FDRP, qFDRP, RC, CC, NRC, NCC}; a value is NaN when its denominator is zero
+     */
+    public double[] calculateReadPairMetrics(List<MHapInfo> mHapInfoList, List<Integer> cpgPosList,
+                                             List<Integer> cpgPosListInRegion) {
+        double[] result = new double[6];
+        Arrays.fill(result, Double.NaN);
+        int nCpg = cpgPosListInRegion.size();
+        if (nCpg < 1) {
+            return result;
+        }
+
+        // collapse the reads that have the same calls at the CpG sites of the region
+        Map<String, RegionCalls> callsMap = new LinkedHashMap<>();
+        for (MHapInfo mHapInfo : mHapInfoList) {
+            String cut = cutReads(mHapInfo, cpgPosList, cpgPosListInRegion);
+            if (cut.length() < 1) {
+                continue;
+            }
+            int offset = Collections.binarySearch(cpgPosListInRegion,
+                    Math.max(mHapInfo.getStart(), cpgPosListInRegion.get(0)));
+            String key = offset + ":" + cut;
+            RegionCalls regionCalls = callsMap.get(key);
+            if (regionCalls == null) {
+                regionCalls = new RegionCalls(offset, cut.toCharArray());
+                callsMap.put(key, regionCalls);
+            }
+            regionCalls.count += mHapInfo.getCnt();
+        }
+        if (callsMap.isEmpty()) {
+            return result;
+        }
+        List<RegionCalls> callsList = new ArrayList<>(callsMap.values());
+        callsList.sort(Comparator.comparingInt(c -> c.offset));
+
+        // MeConcord: calls per CpG site (read concordance) and per read (CpG concordance)
+        long[] methylated = new long[nCpg];
+        long[] unmethylated = new long[nCpg];
+        long mc = 0, nc = 0, tc = 0, mpc = 0, npc = 0;
+        for (RegionCalls c : callsList) {
+            long m = 0;
+            for (int k = 0; k < c.calls.length; k++) {
+                if (c.calls[k] == '1') {
+                    methylated[c.offset + k] += c.count;
+                    m++;
+                } else {
+                    unmethylated[c.offset + k] += c.count;
+                }
+            }
+            long len = c.calls.length;
+            long u = len - m;
+            mc += c.count * m * (m - 1);
+            nc += c.count * u * (u - 1);
+            tc += c.count * len * (len - 1);
+            mpc += c.count * m * (len - 1);
+            npc += c.count * u * (len - 1);
+        }
+        long mr = 0, nr = 0, tr = 0, mpr = 0, npr = 0;
+        for (int k = 0; k < nCpg; k++) {
+            long cov = methylated[k] + unmethylated[k];
+            mr += methylated[k] * (methylated[k] - 1);
+            nr += unmethylated[k] * (unmethylated[k] - 1);
+            tr += cov * (cov - 1);
+            mpr += methylated[k] * Math.max(cov - 1, 0);
+            npr += unmethylated[k] * Math.max(cov - 1, 0);
+        }
+        double rc = ratio(mr + nr, tr);
+        double cc = ratio(mc + nc, tc);
+        double pR = ratio(mpr, mpr + npr);
+        double pC = ratio(mpc, mpc + npc);
+
+        // FDRP and qFDRP: read pairs that share at least one CpG site; the discordant sites of the pairs
+        // are summed by the number of shared sites, so that qFDRP does not depend on the order of the pairs
+        long validPairs = 0;
+        long discordantPairs = 0;
+        long[] discordantByShared = new long[nCpg + 1];
+        for (int i = 0; i < callsList.size(); i++) {
+            RegionCalls a = callsList.get(i);
+            int endA = a.offset + a.calls.length;
+            validPairs += a.count * (a.count - 1) / 2; // identical calls: concordant
+            for (int j = i + 1; j < callsList.size(); j++) {
+                RegionCalls b = callsList.get(j);
+                if (b.offset >= endA) {
+                    break; // sorted by offset: no later read shares a site with read a
+                }
+                int shared = Math.min(endA, b.offset + b.calls.length) - b.offset;
+                int shift = b.offset - a.offset;
+                int discordant = 0;
+                for (int k = 0; k < shared; k++) {
+                    if (a.calls[shift + k] != b.calls[k]) {
+                        discordant++;
+                    }
+                }
+                long weight = a.count * b.count;
+                validPairs += weight;
+                if (discordant > 0) {
+                    discordantPairs += weight;
+                    discordantByShared[shared] += weight * discordant;
+                }
+            }
+        }
+        double qSum = 0.0;
+        for (int h = 1; h <= nCpg; h++) {
+            if (discordantByShared[h] > 0) {
+                qSum += (double) discordantByShared[h] / h;
+            }
+        }
+
+        result[0] = ratio(discordantPairs, validPairs);
+        result[1] = validPairs > 0 ? qSum / validPairs : Double.NaN;
+        result[2] = rc;
+        result[3] = cc;
+        result[4] = rc - (pR * pR + (1 - pR) * (1 - pR));
+        result[5] = cc - (pC * pC + (1 - pC) * (1 - pC));
+        return result;
+    }
+
+    private static double ratio(long numerator, long denominator) {
+        return denominator > 0 ? (double) numerator / denominator : Double.NaN;
+    }
+
 
 
     public boolean isNumeric(String str){

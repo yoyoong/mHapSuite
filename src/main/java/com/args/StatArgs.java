@@ -6,7 +6,7 @@ import com.common.Constants;
 import java.io.Serializable;
 
 public class StatArgs implements Serializable {
-    @Annotation("mHap-level metrics, including Cov,MM,PDR,CHALM,MHL,MCR,MBS,Entropy,and R2")
+    @Annotation(Constants.STAT_METRICS_DESCRIPTION)
     public String metrics = "";
     @Annotation(Constants.MHAPPATH_DESCRIPTION)
     public String mhapPath = "";

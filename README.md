@@ -102,6 +102,17 @@ Example of usage:
 java -jar mHapSuite-2.3-jar-with-dependencies.jar convert -inputFile SRX8472828.bam -cpgPath hg19_CpG.gz -outputFile test.mhap.gz
 ```
 
+Converting a wgbstools pat file:
+```
+java -jar mHapSuite-2.3-jar-with-dependencies.jar convert -inputFile sample.pat.gz -cpgPath hg19_CpG.gz -pat -outputFile sample.mhap.gz
+tabix -s 1 -b 2 -e 3 sample.mhap.gz
+```
+- The CpG file turns the CpG indexes of the pat file into positions, so it must list the same CpGs as the wgbstools reference genome the pat file was made with (hg19_CpG.gz matches the wgbstools hg19 genome).
+- wgbstools numbers CpGs one chromosome after another. If the pat file covers every chromosome of the CpG file, its chromosome order is used; otherwise the default wgbstools order (1, 2, ..., X, Y, M). A pat line whose CpG indexes fall outside its own chromosome stops the conversion with an error.
+- pat files have no strand, so every record gets "+".
+- A read with missing CpGs ("." in the pat file, for example between the two mates of a pair) is kept as one record with "." at those CpGs. `-cutFlag` splits it at the missing CpGs and `-filterFlag` drops it.
+- convert exits with status 1 when it fails.
+
 ## merge
 This function merges multiple sorted mHap files, produce a single sorted mHap file.
 ```

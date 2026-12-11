@@ -24,7 +24,34 @@ public class Convert {
     public RegionType regionType; // 区域类型
     public File inputFile; // sam/bam文件
 
-    public void convert(ConvertArgs convertArgs) throws Exception {
+    // Order of mHap records: chromosome, start, end, methylation string, strand. Each key is
+    // compared in turn. The previous comparator added weighted compareTo results, and a
+    // String.compareTo result (a length or character difference) could outweigh the start and
+    // end positions, so a record with a long methylation string could be written after records
+    // that start later.
+    private static final Comparator<Map.Entry<String, MHapInfo>> MHAP_ENTRY_ORDER = new Comparator<Map.Entry<String, MHapInfo>>() {
+        public int compare(Map.Entry<String, MHapInfo> e1, Map.Entry<String, MHapInfo> e2) {
+            MHapInfo o1 = e1.getValue();
+            MHapInfo o2 = e2.getValue();
+            int c = o1.getChrom().compareTo(o2.getChrom());
+            if (c == 0) {
+                c = o1.getStart().compareTo(o2.getStart());
+            }
+            if (c == 0) {
+                c = o1.getEnd().compareTo(o2.getEnd());
+            }
+            if (c == 0) {
+                c = o1.getCpg().compareTo(o2.getCpg());
+            }
+            if (c == 0) {
+                c = o1.getStrand().compareTo(o2.getStrand());
+            }
+            return c;
+        }
+    };
+
+    // Returns false if the conversion failed
+    public boolean convert(ConvertArgs convertArgs) throws Exception {
         log.info("command.Convert start!");
         args = convertArgs;
 
@@ -32,14 +59,14 @@ public class Convert {
         boolean checkResult = checkArgs();
         if (!checkResult) {
             log.error("Checkargs fail, please check the command.");
-            return;
+            return false;
         }
 
         // 数据初始化
         boolean initResult = initData();
         if (!initResult) {
             log.error("InitData fail, please check the command.");
-            return;
+            return false;
         }
 
         String mhapFileName = "";
@@ -54,13 +81,17 @@ public class Convert {
             boolean convertPatResult = convertPat(bufferedWriter);
             if (!convertPatResult) {
                 log.error("convertPat fail, please check the command.");
-                return;
+                bufferedWriter.close();
+                new File(mhapFileName).delete();
+                return false;
             }
         } else {
             boolean convertBamResult = convertBam(bufferedWriter);
             if (!convertBamResult) {
                 log.error("convertBam fail, please check the command.");
-                return;
+                bufferedWriter.close();
+                new File(mhapFileName).delete();
+                return false;
             }
         }
 
@@ -82,6 +113,7 @@ public class Convert {
         new File(mhapFileName).delete();
 
         log.info("command.Convert end! ");
+        return true;
     }
 
     private boolean convertBam(BufferedWriter bufferedWriter) throws Exception {
@@ -111,58 +143,100 @@ public class Convert {
     }
 
     private boolean convertPat(BufferedWriter bufferedWriter) throws Exception {
-        // 先获取pat文件染色体的顺序列表
-        List<String> sortedChrList = new ArrayList<>();
-        FileInputStream fileInputStream = new FileInputStream(args.getInputFile());
-        GZIPInputStream gzipInputStream = new GZIPInputStream(fileInputStream);
-        InputStreamReader inputStreamReader = new InputStreamReader(gzipInputStream);
-        BufferedReader bufferedReader = new BufferedReader(inputStreamReader);
+        // Chromosomes of the pat file, in file order. A wgbstools pat file is sorted by CpG
+        // index, so every chromosome must form one block of lines.
+        List<String> patChromList = new ArrayList<>();
+        BufferedReader bufferedReader = new BufferedReader(new InputStreamReader(
+                new GZIPInputStream(new FileInputStream(args.getInputFile()))));
         String patLine = "";
+        String lastChrom = "";
         while ((patLine = bufferedReader.readLine()) != null && !patLine.equals("")) {
             String chrom = patLine.split("\t")[0];
-            if (!sortedChrList.contains(chrom)) {
-                sortedChrList.add(chrom);
+            if (!chrom.equals(lastChrom)) {
+                if (patChromList.contains(chrom)) {
+                    log.error("The pat file is not sorted: chromosome " + chrom + " appears in more than one block of lines.");
+                    bufferedReader.close();
+                    return false;
+                }
+                patChromList.add(chrom);
+                lastChrom = chrom;
             }
         }
-
+        bufferedReader.close();
         log.info("Get chrom order end.");
-        List<String> chrList = Collections.unmodifiableList(sortedChrList); // 列表顺序不会改变
 
-        // get whole cpg position list map
+        // CpG positions of every chromosome in the CpG file
         Map<String, List<Integer>> cpgPosListMap = new HashMap<>();
         TabixReader tabixReader = new TabixReader(args.getCpgPath());
-        String cpgLine = tabixReader.readLine();
-        while(cpgLine != null && !cpgLine.equals("")) {
-            if (cpgLine.split("\t").length < 3) {
-                continue;
-            } else {
-                String chrom = cpgLine.split("\t")[0];
-                if (cpgPosListMap.containsKey(chrom)) {
-                    cpgPosListMap.get(chrom).add(Integer.valueOf(cpgLine.split("\t")[1]));
-                } else {
-                    List<Integer> chromCpgPosList = new ArrayList<>();
-                    chromCpgPosList.add(Integer.valueOf(cpgLine.split("\t")[1]));
-                    cpgPosListMap.put(chrom, chromCpgPosList);
-                }
-                cpgLine = tabixReader.readLine();
+        String cpgLine;
+        while ((cpgLine = tabixReader.readLine()) != null) {
+            String[] fields = cpgLine.split("\t");
+            if (cpgLine.isEmpty() || cpgLine.startsWith("#") || fields.length < 3) {
+                continue; // skip header, comment and malformed lines
             }
+            List<Integer> chromCpgPosList = cpgPosListMap.get(fields[0]);
+            if (chromCpgPosList == null) {
+                chromCpgPosList = new ArrayList<>();
+                cpgPosListMap.put(fields[0], chromCpgPosList);
+            }
+            chromCpgPosList.add(Integer.valueOf(fields[1]));
         }
+        tabixReader.close();
         log.info("Read cpg reference file end.");
 
-        // 按pat文件染色体的顺序重新排列cpg参考文件的顺序
-        List<Integer> cpgPosList = new ArrayList<>();
-        for (int i = 0; i < chrList.size(); i++) {
-            String chrom = chrList.get(i);
-            List<Integer> chromCpgPosList = cpgPosListMap.get(chrom);
-            cpgPosList.addAll(chromCpgPosList);
+        // wgbstools numbers the CpGs of its reference genome one chromosome after another. If the
+        // pat file covers every chromosome of the CpG file, the pat file gives that order. Otherwise
+        // the default order of wgbstools init_genome is used: only chromosomes named (chr)N, X, Y,
+        // M or MT, sorted 1, 2, ..., X, Y, M. Using only the chromosomes present in the pat file
+        // would shift the positions of every chromosome after a missing one.
+        for (String chrom : patChromList) {
+            if (!cpgPosListMap.containsKey(chrom)) {
+                log.error("Chromosome " + chrom + " of the pat file is not in the CpG file " + args.getCpgPath());
+                return false;
+            }
+        }
+        List<String> genomeChromList = new ArrayList<>();
+        for (String chrom : cpgPosListMap.keySet()) {
+            if (isWgbstoolsChrom(chrom)) {
+                genomeChromList.add(chrom);
+            }
+        }
+        List<String> chromOrder;
+        if (patChromList.containsAll(genomeChromList)) {
+            chromOrder = patChromList;
+        } else {
+            Collections.sort(genomeChromList, new Comparator<String>() {
+                public int compare(String c1, String c2) {
+                    int c = Integer.compare(wgbstoolsChromRank(c1), wgbstoolsChromRank(c2));
+                    return c != 0 ? c : c1.compareTo(c2);
+                }
+            });
+            chromOrder = genomeChromList;
+            int lastRank = -1;
+            for (String chrom : patChromList) {
+                int rank = chromOrder.indexOf(chrom);
+                if (rank < lastRank || rank < 0) {
+                    log.error("The pat file does not cover every chromosome of the CpG file, and its chromosome order "
+                            + patChromList + " differs from the default wgbstools order " + chromOrder
+                            + ". The CpG indexes cannot be mapped to positions.");
+                    return false;
+                }
+                lastRank = rank;
+            }
+        }
+        Map<String, Integer> chromOffsetMap = new HashMap<>();
+        int offset = 0;
+        for (String chrom : chromOrder) {
+            chromOffsetMap.put(chrom, offset);
+            offset += cpgPosListMap.get(chrom).size();
         }
 
-        long completeLine = 0l;
-        fileInputStream = new FileInputStream(args.getInputFile());
-        gzipInputStream = new GZIPInputStream(fileInputStream);
-        inputStreamReader = new InputStreamReader(gzipInputStream);
-        bufferedReader = new BufferedReader(inputStreamReader);
-        String lastChrom = "";
+        long completeLine = 0L;
+        bufferedReader = new BufferedReader(new InputStreamReader(
+                new GZIPInputStream(new FileInputStream(args.getInputFile()))));
+        lastChrom = "";
+        List<Integer> chromCpgPosList = null;
+        int chromOffset = 0;
         Map<String, MHapInfo> mHapInfoMap = new HashMap<>();
         while ((patLine = bufferedReader.readLine()) != null && !patLine.equals("")) {
             completeLine++;
@@ -170,133 +244,132 @@ public class Convert {
                 log.info("Complete convert pat file "  + completeLine + " lines.");
             }
 
-            if(patLine == null || patLine.split("\t").length < 4) {
+            String[] fields = patLine.split("\t");
+            if (fields.length < 4) {
                 continue;
             }
+            String thisChrom = fields[0];
+            int startLine = Integer.parseInt(fields[1]);
+            String cpgInfoStr = fields[2];
+            int readNum = Integer.parseInt(fields[3]);
 
-            String thisChrom = patLine.split("\t")[0];
-            Integer startLine = Integer.valueOf(patLine.split("\t")[1]);
-            String cpgInfoStr = patLine.split("\t")[2];
-            Integer readNum = Integer.valueOf(patLine.split("\t")[3]);
-
-
-            if (args.isFilterFlag()) {
-                if (cpgInfoStr.contains(".")) {
-                    continue;
-                }
-
-                Integer startPos = cpgPosList.get(startLine - 1);
-                Integer endPos = cpgPosList.get(startLine + cpgInfoStr.length() - 2);
-
-                String cpgStr = ""; // cpg string in format of 0/1
-                for (char cpg : cpgInfoStr.toCharArray()) {
-                    if (cpg == 'C') {
-                        cpgStr += "1";
-                    } else if (cpg == 'T') {
-                        cpgStr += "0";
-                    }
-                }
-
-                bufferedWriter.write(thisChrom + "\t" + startPos + "\t" + endPos + "\t" + cpgStr + "\t" + readNum + "\t" + "+" + "\n");
-            } else {
-                if (!lastChrom.equals("") && !lastChrom.equals(thisChrom)) {
-                    // 对mHap数据进行排序
-                    List<Map.Entry<String, MHapInfo>> mHapInfoMapSorted = new ArrayList<Map.Entry<String, MHapInfo>>(mHapInfoMap.entrySet());
-                    Collections.sort(mHapInfoMapSorted, new Comparator<Map.Entry<String, MHapInfo>>() { //升序排序
-                        public int compare(Map.Entry<String, MHapInfo> o1, Map.Entry<String, MHapInfo> o2) {
-                            return o1.getValue().getChrom().compareTo(o2.getValue().getChrom()) * 10000
-                                    + o1.getValue().getStart().compareTo(o2.getValue().getStart()) * 1000
-                                    + o1.getValue().getEnd().compareTo(o2.getValue().getEnd()) * 100
-                                    + o1.getValue().getCpg().compareTo(o2.getValue().getCpg()) * 10
-                                    + o1.getValue().getStrand().compareTo(o2.getValue().getStrand());
-                        }
-                    });
-
-                    // 写入文件
-                    for(Map.Entry<String, MHapInfo> mHapInfo : mHapInfoMapSorted) {
-                        bufferedWriter.write(mHapInfo.getValue().print() + "\n");
-                    }
-
+            if (!thisChrom.equals(lastChrom)) {
+                if (!lastChrom.equals("")) {
+                    writeSortedMHap(mHapInfoMap, bufferedWriter);
                     log.info("Convert " + lastChrom + " end.");
                     mHapInfoMap = new HashMap<>();
                 }
-
-                if (args.isCutFlag()) {
-                    int currentPos = 0;
-                    String[] cpgInfoArray = cpgInfoStr.toUpperCase().split("\\.+");
-                    for (String cpgInfo : cpgInfoArray) {
-                        if (cpgInfo.contains("C") || cpgInfo.contains("T")) {
-                            int startIndex = cpgInfoStr.indexOf(cpgInfo, currentPos);
-                            currentPos = startIndex + cpgInfo.length();
-
-                            Integer startCpgPos = cpgPosList.get(startLine + startIndex - 1);
-                            Integer endCpgPos = cpgPosList.get(startLine + startIndex + cpgInfo.length() - 2);
-                            String cpgStr = ""; // cpg string in format of 0/1
-                            for (char cpg : cpgInfo.toCharArray()) {
-                                if (cpg == 'C') {
-                                    cpgStr += "1";
-                                } else if (cpg == 'T') {
-                                    cpgStr += "0";
-                                }
-                            }
-                            MHapInfo mHapInfo = new MHapInfo(thisChrom, startCpgPos, endCpgPos, cpgStr, readNum, "+");
-                            if (mHapInfoMap.containsKey(mHapInfo.indexByReadAndStrand())) {
-                                mHapInfoMap.get(mHapInfo.indexByReadAndStrand()).setCnt(
-                                        mHapInfoMap.get(mHapInfo.indexByReadAndStrand()).getCnt() + readNum);
-                            } else {
-                                mHapInfoMap.put(mHapInfo.indexByReadAndStrand(), mHapInfo);
-                            }
-                        }
-                    }
-                } else { // 20250702 pat convert support include missing site
-                    String cpgInfo = cpgInfoStr;
-                    if (cpgInfo.contains("C") || cpgInfo.contains("T") || cpgInfo.contains(".")) {
-                        Integer startCpgPos = cpgPosList.get(startLine - 1);
-                        Integer endCpgPos = cpgPosList.get(startLine + cpgInfo.length() - 2);
-                        String cpgStr = ""; // cpg string in format of 0/1
-                        for (char cpg : cpgInfo.toCharArray()) {
-                            if (cpg == 'C') {
-                                cpgStr += "1";
-                            } else if (cpg == 'T') {
-                                cpgStr += "0";
-                            } else if (cpg == '.') {
-                                cpgStr += ".";
-                            }
-                        }
-                        MHapInfo mHapInfo = new MHapInfo(thisChrom, startCpgPos, endCpgPos, cpgStr, readNum, "+");
-                        if (mHapInfoMap.containsKey(mHapInfo.indexByReadAndStrand())) {
-                            mHapInfoMap.get(mHapInfo.indexByReadAndStrand()).setCnt(
-                                    mHapInfoMap.get(mHapInfo.indexByReadAndStrand()).getCnt() + readNum);
-                        } else {
-                            mHapInfoMap.put(mHapInfo.indexByReadAndStrand(), mHapInfo);
-                        }
-                    }
-                }
-
+                chromCpgPosList = cpgPosListMap.get(thisChrom);
+                chromOffset = chromOffsetMap.get(thisChrom);
                 lastChrom = thisChrom;
             }
-        }
 
-        // 对mHap数据进行排序
-        List<Map.Entry<String, MHapInfo>> mHapInfoMapSorted = new ArrayList<Map.Entry<String, MHapInfo>>(mHapInfoMap.entrySet());
-        Collections.sort(mHapInfoMapSorted, new Comparator<Map.Entry<String, MHapInfo>>() { //升序排序
-            public int compare(Map.Entry<String, MHapInfo> o1, Map.Entry<String, MHapInfo> o2) {
-                return o1.getValue().getChrom().compareTo(o2.getValue().getChrom()) * 10000
-                        + o1.getValue().getStart().compareTo(o2.getValue().getStart()) * 1000
-                        + o1.getValue().getEnd().compareTo(o2.getValue().getEnd()) * 100
-                        + o1.getValue().getCpg().compareTo(o2.getValue().getCpg()) * 10
-                        + o1.getValue().getStrand().compareTo(o2.getValue().getStrand());
+            // Every CpG index of the line must fall on the line's own chromosome
+            int first = startLine - chromOffset - 1;
+            int last = first + cpgInfoStr.length() - 1;
+            if (first < 0 || last >= chromCpgPosList.size()) {
+                log.error("Line " + completeLine + " of the pat file: CpG indexes " + startLine + "-"
+                        + (startLine + cpgInfoStr.length() - 1) + " are outside chromosome " + thisChrom
+                        + " (indexes " + (chromOffset + 1) + "-" + (chromOffset + chromCpgPosList.size())
+                        + "). The CpG file does not match the reference genome of the pat file.");
+                bufferedReader.close();
+                return false;
             }
-        });
+            String cpgStr = patToMethString(cpgInfoStr);
+            if (cpgStr == null) {
+                log.error("Line " + completeLine + " of the pat file: unexpected character in " + cpgInfoStr
+                        + " (expected C, T or .).");
+                bufferedReader.close();
+                return false;
+            }
 
-        // 写入文件
-        for(Map.Entry<String, MHapInfo> mHapInfo : mHapInfoMapSorted) {
-            bufferedWriter.write(mHapInfo.getValue().print() + "\n");
+            if (args.isFilterFlag()) { // skip reads with missing CpGs
+                if (!cpgStr.contains(".")) {
+                    addMHapInfo(mHapInfoMap, new MHapInfo(thisChrom, chromCpgPosList.get(first),
+                            chromCpgPosList.get(last), cpgStr, readNum, "+"));
+                }
+            } else if (args.isCutFlag()) { // one record per run of called CpGs
+                int i = 0;
+                while (i < cpgStr.length()) {
+                    if (cpgStr.charAt(i) == '.') {
+                        i++;
+                        continue;
+                    }
+                    int j = i;
+                    while (j < cpgStr.length() && cpgStr.charAt(j) != '.') {
+                        j++;
+                    }
+                    addMHapInfo(mHapInfoMap, new MHapInfo(thisChrom, chromCpgPosList.get(first + i),
+                            chromCpgPosList.get(first + j - 1), cpgStr.substring(i, j), readNum, "+"));
+                    i = j;
+                }
+            } else { // 20250702 pat convert support include missing site
+                addMHapInfo(mHapInfoMap, new MHapInfo(thisChrom, chromCpgPosList.get(first),
+                        chromCpgPosList.get(last), cpgStr, readNum, "+"));
+            }
         }
+        bufferedReader.close();
 
+        writeSortedMHap(mHapInfoMap, bufferedWriter);
         log.info("Convert " + lastChrom + " end.");
 
         return true;
+    }
+
+    // Chromosomes kept by wgbstools init_genome: (chr)N, X, Y, M or MT
+    private static boolean isWgbstoolsChrom(String chrom) {
+        return chrom.matches("^(chr)?(\\d+|[XYM]|MT)$");
+    }
+
+    // Rank of a chromosome in the default wgbstools order (chromosome_order in init_genome.py)
+    private static int wgbstoolsChromRank(String chrom) {
+        String c = chrom.startsWith("chr") ? chrom.substring(3) : chrom;
+        if (c.matches("\\d{1,9}")) {
+            return Integer.parseInt(c);
+        } else if (c.equals("X")) {
+            return 1000000000;
+        } else if (c.equals("Y")) {
+            return 1000000001;
+        } else if (c.equals("M") || c.equals("MT")) {
+            return 1000000002;
+        }
+        return 1000000003;
+    }
+
+    // Methylation string of a pat pattern: C -> 1, T -> 0, . -> . (null for any other character)
+    private static String patToMethString(String pattern) {
+        StringBuilder sb = new StringBuilder(pattern.length());
+        for (int i = 0; i < pattern.length(); i++) {
+            char c = pattern.charAt(i);
+            if (c == 'C') {
+                sb.append('1');
+            } else if (c == 'T') {
+                sb.append('0');
+            } else if (c == '.') {
+                sb.append('.');
+            } else {
+                return null;
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void addMHapInfo(Map<String, MHapInfo> mHapInfoMap, MHapInfo mHapInfo) {
+        String key = mHapInfo.indexByReadAndStrand();
+        MHapInfo old = mHapInfoMap.get(key);
+        if (old != null) {
+            old.setCnt(old.getCnt() + mHapInfo.getCnt());
+        } else {
+            mHapInfoMap.put(key, mHapInfo);
+        }
+    }
+
+    private static void writeSortedMHap(Map<String, MHapInfo> mHapInfoMap, BufferedWriter bufferedWriter) throws IOException {
+        List<Map.Entry<String, MHapInfo>> mHapInfoMapSorted = new ArrayList<Map.Entry<String, MHapInfo>>(mHapInfoMap.entrySet());
+        Collections.sort(mHapInfoMapSorted, MHAP_ENTRY_ORDER);
+        for (Map.Entry<String, MHapInfo> mHapInfo : mHapInfoMapSorted) {
+            bufferedWriter.write(mHapInfo.getValue().print() + "\n");
+        }
     }
 
     private boolean checkArgs() {
@@ -557,15 +630,7 @@ public class Convert {
 
         // 对mHap数据进行排序
         List<Map.Entry<String, MHapInfo>> outputMHapMapSorted = new ArrayList<Map.Entry<String, MHapInfo>>(outputMHapMap.entrySet());
-        Collections.sort(outputMHapMapSorted, new Comparator<Map.Entry<String, MHapInfo>>() { //升序排序
-            public int compare(Map.Entry<String, MHapInfo> o1, Map.Entry<String, MHapInfo> o2) {
-                return o1.getValue().getChrom().compareTo(o2.getValue().getChrom()) * 10000
-                        + o1.getValue().getStart().compareTo(o2.getValue().getStart()) * 1000
-                        + o1.getValue().getEnd().compareTo(o2.getValue().getEnd()) * 100
-                        + o1.getValue().getCpg().compareTo(o2.getValue().getCpg()) * 10
-                        + o1.getValue().getStrand().compareTo(o2.getValue().getStrand());
-            }
-        });
+        Collections.sort(outputMHapMapSorted, MHAP_ENTRY_ORDER); //升序排序
 
         for(Map.Entry<String, MHapInfo> mHapInfo : outputMHapMapSorted) {
             bufferedWriter.write(mHapInfo.getValue().print() + "\n");

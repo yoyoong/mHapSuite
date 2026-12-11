@@ -34,7 +34,9 @@ public class Main {
             } else if (args[0].equals("convert")) {
                 ConvertArgs convertArgs = parseConvert(args);
                 if (convertArgs != null) {
-                    convert.convert(convertArgs);
+                    if (!convert.convert(convertArgs)) {
+                        System.exit(1);
+                    }
                 }
             } else if (args[0].equals("merge")) {
                 MergeArgs mergeArgs = parseMerge(args);
